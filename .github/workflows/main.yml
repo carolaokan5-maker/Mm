@@ -1,0 +1,94 @@
+name: Build Pediatric Clinic APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Build Android APK (Android 10+)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate or extract ZIP project
+        run: |
+          set -e
+          if [ -f settings.gradle.kts ]; then
+            echo "PROJECT_DIR=." >> "$GITHUB_ENV"
+          else
+            ZIP_FILE=$(find . -maxdepth 2 -name "*.zip" | head -n 1)
+            if [ -z "$ZIP_FILE" ]; then
+              echo "No settings.gradle.kts or .zip archive found in repository."
+              exit 1
+            fi
+            unzip -oq "$ZIP_FILE" -d extracted_project
+            GRADLE_SETTINGS=$(find extracted_project -name "settings.gradle.kts" | head -n 1)
+            if [ -z "$GRADLE_SETTINGS" ]; then
+              echo "settings.gradle.kts not found inside $ZIP_FILE"
+              exit 1
+            fi
+            echo "PROJECT_DIR=$(dirname "$GRADLE_SETTINGS")" >> "$GITHUB_ENV"
+          fi
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Accept Android SDK licenses
+        run: |
+          SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMANAGER=$(find "$SDK_DIR/cmdline-tools" -name sdkmanager | head -n 1)
+          if [ -n "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --licenses >/dev/null || true
+          fi
+
+      - name: Prepare signing keystore
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          if [ -f debug.keystore.base64 ]; then
+            base64 -d debug.keystore.base64 > debug.keystore
+          elif [ -f "${{ github.workspace }}/debug.keystore.base64" ]; then
+            base64 -d "${{ github.workspace }}/debug.keystore.base64" > debug.keystore
+          elif [ ! -f debug.keystore ]; then
+            echo "::warning::debug.keystore.base64 not found! Generating a new random keystore whose SHA-1 will NOT match google-services.json."
+            keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+      - name: Verify signing SHA-1 fingerprint
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          keytool -list -v -keystore debug.keystore -alias androiddebugkey -storepass android -keypass android | grep -E "Alias|SHA1:|SHA256:"
+
+      - name: Setup Gradle 9.3.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
+
+      - name: Build Debug APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: gradle assembleDebug --no-daemon
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PediatricClinic-APK
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: Publish direct APK to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="apk-v1.${{ github.run_number }}"
+          gh release create "$TAG" "${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk" \
+            --title "عيادة د. محفوض APK (#${{ github.run_number }})" \
+            --notes "Direct app-debug.apk download without ZIP extraction."
